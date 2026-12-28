@@ -16,7 +16,7 @@ from cuopt import routing
 ##################################################################################################
 
 # DATOS / INSTANCIAS
-datos=pd.read_csv("X_csv/X-n837-k142.csv", sep=';')
+datos=pd.read_csv("Data/X_csv/X-n837-k142.csv", sep=';')
 nodos=len(datos)-1
 n_vehiculos = 142
 capacidad=44
@@ -34,14 +34,14 @@ vehicles=cudf.Series(vehicles, dtype='int32')
 #Capacidad
 capacities=cudf.Series([capacidad]*len(vehicles), dtype='int32')
 #Demanda
-demand_vector=datos.loc[:,"DEMAND"]
+demand_vector=datos.loc[:,"Demanda"]
 demand_vector=cudf.Series(demand_vector.astype('int32'))
 #Matriz de costes
 cost_matrix=np.zeros((len(locations), len(locations)))
 for i in locations:
     for j in locations:
-        punto_a=(datos.loc[i,"XCOORD."], datos.loc[i,"YCOORD."])
-        punto_b=(datos.loc[j,"XCOORD."], datos.loc[j,"YCOORD."])
+        punto_a=(datos.loc[i,"X"], datos.loc[i,"Y"])
+        punto_b=(datos.loc[j,"X"], datos.loc[j,"Y"])
         distancia=calcular_distancia(punto_a, punto_b)
         cost_matrix[i][j]=distancia
 # Columnas iniciales mínimas 
@@ -57,18 +57,24 @@ mu = 0.0
 
 #######MODELO###########
 inicio_total=time.time()
+rutas_iniciales=[]  # Solución completa de la primera llamada a cuOpt (arranque del MILP)
 
 for it in range(50):
     data_model=routing.DataModel(len(locations),len(vehicles))
     data_model.add_cost_matrix(cost_matrix)
     data_model.add_capacity_dimension("demand", demand_vector, capacities)
     data_model.set_order_prizes(pi.clip(lower=0.0))
+    # Dual de flota (mu <= 0) como coste fijo por vehículo: cuOpt optimiza así el coste reducido
+    data_model.set_vehicle_fixed_costs(cudf.Series([max(0.0, -mu)]*len(vehicles), dtype='float32'))
 
     inicio=time.time()
     settings = routing.SolverSettings()
     settings.set_verbose_mode(False)
     settings.set_time_limit(5)
     cuopt_solution = routing.Solve(data_model, settings)
+    if cuopt_solution.get_status() != 0:
+        print(f"Iter {it+1:02d} | cuOpt sin solución válida: {cuopt_solution.get_message()}")
+        break
 
     datos_rutas=cuopt_solution.get_route().to_pandas()
     pi_np=pi.to_numpy()
@@ -82,6 +88,9 @@ for it in range(50):
 
         if len(ruta) == 0:
             continue
+
+        if it == 0:
+            rutas_iniciales.append(ruta)
 
         # 2. Calcular el coste de ida, recorrido entre clientes y vuelta al depósito
         secuencia = [0] + ruta + [0]
@@ -122,6 +131,8 @@ for it in range(50):
 
     #Resolver
     model.solve(GUROBI(msg=False))
+    if model.status != LpStatusOptimal:
+        raise RuntimeError(f"Maestro no óptimo: {LpStatus[model.status]}")
 
     # Actualizar precios sombra para la siguiente vuelta
     nuevos_pi = [0.0] + [model.constraints[f"c_{i}"].pi for i in range(1, nodos + 1)]
@@ -150,7 +161,14 @@ for i in range(1, nodos + 1):
 milp += lpSum(y) <= n_vehiculos
 
 #Resolver y mostrar
-milp.solve(GUROBI(msg=False))
+# Arranque en caliente: con flota tan ajustada, a Gurobi le cuesta hallar una primera solución
+for r, c in enumerate(columnas):
+    y[r].setInitialValue(1 if c["nodos"] in rutas_iniciales else 0)
+milp.solve(GUROBI(msg=False, timeLimit=300, warmStart=True))
+# Con límite de tiempo puede haber solución factible sin óptimo demostrado
+if milp.solverModel.SolCount == 0:
+    raise RuntimeError(f"MILP sin solución factible: {LpStatus[milp.status]}")
+print(f"\nEstado MILP: {LpStatus[milp.status]} | Gap: {milp.solverModel.MIPGap:.4%} | Columnas: {len(columnas)}")
 
 rutas_finales = [columnas[r] for r in range(len(columnas)) if value(y[r]) > 0.5]
 print(f"\nTiempo total: {time.time() - inicio_total:.2f}s | Coste Final MILP: {value(milp.objective):.2f} | Rutas usadas: {len(rutas_finales)}/{n_vehiculos}")
